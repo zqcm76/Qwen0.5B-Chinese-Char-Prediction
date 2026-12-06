@@ -1,0 +1,34 @@
+# Python caches & editors
+__pycache__/
+*.py[cod]
+*$py.class
+.vscode/
+.idea/
+.DS_Store
+
+# Local private notes / documents
+plan.md
+*.pdf
+
+# Node modules
+node_modules/
+
+# Large pretrained base model weights
+Qwen2.5-0.5B-Instruct/
+
+# Raw corpora & generated datasets (reproducible via src/download_data.py & src/build_*.py)
+data/raw_lccc/
+data/raw_corpora/
+data/lexicon_3498.json
+data/train_80k.jsonl
+data/val_5k.jsonl
+data/val_zero_ctx_2k.jsonl
+data/test_5k.jsonl
+data/test_sentences_300.jsonl
+
+# Model checkpoints & evaluation outputs
+outputs/
+*.pt
+*.bin
+*.safetensors
+*.log
