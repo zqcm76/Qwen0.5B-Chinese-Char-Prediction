@@ -136,6 +136,13 @@ def make_train_collator(pad_id: int):
     return collate
 
 
+def unwrap_causal_lm(model):
+    """Return underlying CausalLM (with .model and .lm_head) for both PeftModel and merged PreTrainedModel."""
+    if hasattr(model, "get_base_model"):
+        return model.get_base_model()
+    return model
+
+
 def forward_active_loss(model, input_ids: torch.Tensor, attention_mask: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     """Compute exact assistant-only causal LM loss without materializing [B, T, 151936] logits.
 
@@ -143,7 +150,7 @@ def forward_active_loss(model, input_ids: torch.Tensor, attention_mask: torch.Te
     positions where shift_labels != -100 (2 tokens per sample), then projects via lm_head.
     Cuts lm_head VRAM by >100x on Qwen2.5's 151k vocabulary while producing identical loss/grads.
     """
-    inner = model.base_model.model if hasattr(model, "base_model") else model
+    inner = unwrap_causal_lm(model)
     backbone_out = inner.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
     hidden = backbone_out.last_hidden_state  # [B, T, H]
 
@@ -168,7 +175,7 @@ def evaluate_fast(
     batch_size: int = 64,
 ) -> dict:
     model.eval()
-    inner = model.base_model.model if hasattr(model, "base_model") else model
+    inner = unwrap_causal_lm(model)
     total = len(eval_items)
     top1 = 0
     top3 = 0
