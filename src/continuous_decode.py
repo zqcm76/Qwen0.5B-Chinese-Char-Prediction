@@ -37,7 +37,7 @@ class ContinuousStrokeDecoder:
 
         base_model = AutoModelForCausalLM.from_pretrained(
             base_path,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             attn_implementation="sdpa",
         )
         model = PeftModel.from_pretrained(base_model, adapter_dir)
@@ -73,8 +73,9 @@ class ContinuousStrokeDecoder:
             last_pos[i] = n - 1
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            logits = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
-            last_logits = logits[torch.arange(bsz, device=self.device), last_pos]
+            hidden = self.model.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
+            last_hidden = hidden[torch.arange(bsz, device=self.device), last_pos]
+            last_logits = self.model.lm_head(last_hidden)
             cand = last_logits.index_select(1, self.vocab_token_ids).float()
             log_probs = torch.log_softmax(cand, dim=-1)
             vals, idxs = torch.topk(log_probs, k=k, dim=-1)

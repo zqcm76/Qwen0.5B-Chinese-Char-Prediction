@@ -22,7 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
 from stroke_utils import PROJECT_ROOT, build_chat_messages
@@ -85,6 +85,36 @@ class StrokeTrainDataset(Dataset):
         return self.items[idx]
 
 
+class LengthBucketBatchSampler(Sampler[List[int]]):
+    """Shuffle samples into mega-batches, sort by length within each mega-batch,
+    then yield shuffled mini-batches. Eliminates padding waste without hurting SGD randomness.
+    """
+
+    def __init__(self, lengths: List[int], batch_size: int, mega_mult: int = 50, seed: int = 42) -> None:
+        self.lengths = lengths
+        self.batch_size = batch_size
+        self.mega_size = batch_size * mega_mult
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.lengths) / self.batch_size)
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+        indices = rng.permutation(len(self.lengths))
+        batches: List[List[int]] = []
+        for start in range(0, len(indices), self.mega_size):
+            mega = indices[start : start + self.mega_size].tolist()
+            mega.sort(key=lambda i: self.lengths[i])
+            for bstart in range(0, len(mega), self.batch_size):
+                batches.append(mega[bstart : bstart + self.batch_size])
+        rng.shuffle(batches)
+        for b in batches:
+            yield b
+
+
 def make_train_collator(pad_id: int):
     def collate(batch):
         max_len = max(len(x[0]) for x in batch)
@@ -106,6 +136,27 @@ def make_train_collator(pad_id: int):
     return collate
 
 
+def forward_active_loss(model, input_ids: torch.Tensor, attention_mask: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Compute exact assistant-only causal LM loss without materializing [B, T, 151936] logits.
+
+    Runs the LoRA-adapted transformer backbone, gathers ONLY the hidden states at
+    positions where shift_labels != -100 (2 tokens per sample), then projects via lm_head.
+    Cuts lm_head VRAM by >100x on Qwen2.5's 151k vocabulary while producing identical loss/grads.
+    """
+    inner = model.base_model.model if hasattr(model, "base_model") else model
+    backbone_out = inner.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    hidden = backbone_out.last_hidden_state  # [B, T, H]
+
+    shift_hidden = hidden[:, :-1, :].contiguous()
+    shift_labels = labels[:, 1:].contiguous()
+    mask = shift_labels != -100
+    active_hidden = shift_hidden[mask]  # [N_active, H]
+    active_labels = shift_labels[mask]  # [N_active]
+
+    logits = inner.lm_head(active_hidden).float()  # [N_active, V]
+    return F.cross_entropy(logits, active_labels)
+
+
 @torch.inference_mode()
 def evaluate_fast(
     model,
@@ -117,6 +168,7 @@ def evaluate_fast(
     batch_size: int = 64,
 ) -> dict:
     model.eval()
+    inner = model.base_model.model if hasattr(model, "base_model") else model
     total = len(eval_items)
     top1 = 0
     top3 = 0
@@ -125,7 +177,7 @@ def evaluate_fast(
     by_sc = defaultdict(lambda: [0, 0, 0])  # n, top1, top3
     per_char = defaultdict(lambda: [0, 0])  # n, top1
 
-    # Process in batches with right-padding and index exact last non-pad position
+    # Process in batches with right-padding and project lm_head ONLY on last_pos
     for start in range(0, total, batch_size):
         chunk = eval_items[start : start + batch_size]
         max_len = max(len(x[0]) for x in chunk)
@@ -141,9 +193,10 @@ def evaluate_fast(
             last_pos[i] = n - 1
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-            last_logits = out.logits[torch.arange(bsz, device=device), last_pos]  # [B, V]
-            cand_logits = last_logits.index_select(1, vocab_token_ids)  # [B, 3498]
+            hidden = inner.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
+            last_hidden = hidden[torch.arange(bsz, device=device), last_pos]  # [B, H]
+            last_logits = inner.lm_head(last_hidden)  # [B, V]
+            cand_logits = last_logits.index_select(1, vocab_token_ids)  # [B, 3499]
             top3_vidx = torch.topk(cand_logits, k=3, dim=-1).indices.cpu().tolist()
 
         for i, (_, tid, sc, ctx_len) in enumerate(chunk):
@@ -184,12 +237,13 @@ def evaluate_fast(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--batch_size", type=int, default=32)
-    parser.add_argument("--grad_accum", type=int, default=2)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--grad_accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--lora_r", type=int, default=32)
     parser.add_argument("--lora_alpha", type=int, default=64)
     parser.add_argument("--lora_dropout", type=float, default=0.05)
+    parser.add_argument("--grad_ckpt", action="store_true", help="Enable gradient checkpointing for ultra-low VRAM")
     parser.add_argument("--max_train_samples", type=int, default=None)
     parser.add_argument("--output_dir", type=str, default=str(PROJECT_ROOT / "outputs" / "qwen05b_lora_stroke"))
     parser.add_argument("--seed", type=int, default=20261206)
@@ -238,10 +292,13 @@ def main() -> None:
     # Load Qwen2.5-0.5B-Instruct + LoRA
     base_model = AutoModelForCausalLM.from_pretrained(
         model_path,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation="sdpa",
     )
     base_model.config.use_cache = False
+    if args.grad_ckpt:
+        base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        base_model.enable_input_require_grads()
 
     lora_cfg = LoraConfig(
         r=args.lora_r,
@@ -255,10 +312,14 @@ def main() -> None:
     model.to(device)
     model.print_trainable_parameters()
 
+    batch_sampler = LengthBucketBatchSampler(
+        [len(x[0]) for x in train_items],
+        batch_size=args.batch_size,
+        seed=args.seed,
+    )
     loader = DataLoader(
         StrokeTrainDataset(train_items),
-        batch_size=args.batch_size,
-        shuffle=True,
+        batch_sampler=batch_sampler,
         collate_fn=make_train_collator(tokenizer.pad_token_id),
         num_workers=0,
         pin_memory=True,
@@ -300,8 +361,7 @@ def main() -> None:
             labels = batch["labels"].to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-                loss = outputs.loss / args.grad_accum
+                loss = forward_active_loss(model, input_ids, attention_mask, labels) / args.grad_accum
 
             loss.backward()
             running_loss += loss.item() * args.grad_accum

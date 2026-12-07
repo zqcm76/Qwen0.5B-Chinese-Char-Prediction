@@ -38,7 +38,8 @@ def predict_single(
         prefix = prefix["input_ids"]
     inp = torch.tensor([prefix], dtype=torch.long, device=device)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        logits = model(input_ids=inp, use_cache=False).logits[0, -1]
+        hidden = model.model(input_ids=inp, use_cache=False).last_hidden_state[0, -1]
+        logits = model.lm_head(hidden)
         cand = logits.index_select(0, vocab_token_ids)
         probs = torch.softmax(cand.float(), dim=-1)
         vals, idxs = torch.topk(probs, k=topk)
@@ -77,7 +78,7 @@ def main() -> None:
 
     base_model = AutoModelForCausalLM.from_pretrained(
         base_path,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         attn_implementation="sdpa",
     )
     model = PeftModel.from_pretrained(base_model, args.adapter_dir)

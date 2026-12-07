@@ -86,11 +86,11 @@ python src/dict_baseline.py
 # 快速冒烟测试（可选）
 python src/train_lora.py --max_train_samples 2000 --epochs 1 --output_dir outputs/smoke_test
 
-# 全量 80,000 样本训练（RTX 3060 6GB bf16 约 12~18 分钟）
+# 全量 80,000 样本训练（RTX 3060 6GB 峰值显存 ~3.5~4.3GB）
 python src/train_lora.py \
   --epochs 5 \
-  --batch_size 32 \
-  --grad_accum 2 \
+  --batch_size 16 \
+  --grad_accum 4 \
   --lr 4e-4 \
   --lora_r 32 \
   --lora_alpha 64 \
