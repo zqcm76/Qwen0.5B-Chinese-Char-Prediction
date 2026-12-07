@@ -40,11 +40,12 @@ def stream_single_char(
     for step in range(1, len(full_strokes) + 1):
         prefix_s = full_strokes[:step]
         t0 = time.perf_counter()
-        full_c, pref_c = (None, None)
-        if decoder.use_candidates and decoder.engine is not None:
-            full_c, pref_c = decoder.engine.query_both(prefix_s, k_full=5, k_prefix=3)
+        full_sc, pref_sc = (None, None)
+        if decoder.engine is not None:
+            full_sc = decoder.engine.query_full(prefix_s, k=15)
+            pref_sc = decoder.engine.query_prefix(prefix_s, k=5, exclude=[c for c, _ in full_sc])
         top3 = decoder.batch_topk_logprobs(
-            [left_context], prefix_s, k=3, full_cands=full_c, prefix_cands=pref_c
+            [left_context], prefix_s, k=3, full_scored=full_sc, prefix_scored=pref_sc
         )[0]
         ms = (time.perf_counter() - t0) * 1000.0
         top3_str = "  ".join(f"{ch}({math.exp(lp)*100:4.1f}%)" for ch, lp in top3)
@@ -75,12 +76,13 @@ def stream_continuous_sentence(
         n_err = sum(1 for a, b in zip(gt_llm, obs_llm) if a != b)
 
         t0 = time.perf_counter()
-        full_c, pref_c = (None, None)
-        if decoder.use_candidates and decoder.engine is not None:
-            full_c, pref_c = decoder.engine.query_both(obs_llm, k_full=5, k_prefix=3)
+        full_sc, pref_sc = (None, None)
+        if decoder.engine is not None:
+            full_sc = decoder.engine.query_full(obs_llm, k=15)
+            pref_sc = decoder.engine.query_prefix(obs_llm, k=5, exclude=[c for c, _ in full_sc])
         ctxs = [b[1] for b in beams]
         topk_list = decoder.batch_topk_logprobs(
-            ctxs, obs_llm, k=beam_size, full_cands=full_c, prefix_cands=pref_c
+            ctxs, obs_llm, k=beam_size, full_scored=full_sc, prefix_scored=pref_sc
         )
         next_beams: List[Tuple[float, str]] = []
         for (sc, pref), cands in zip(beams, topk_list):

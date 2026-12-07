@@ -207,7 +207,7 @@ def evaluate_fast(
     tid_to_vidx: Dict[int, int],
     pad_id: int,
     device: torch.device,
-    batch_size: int = 64,
+    batch_size: int = 32,
 ) -> dict:
     model.eval()
     inner = unwrap_causal_lm(model)

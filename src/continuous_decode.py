@@ -1,9 +1,9 @@
 """Continuous autoregressive multi-character decoding for real-time interactive writing.
 
-Supports both Pure End-to-End and Dual-Channel Hybrid LoRA adapters (auto-detected via
-model_meta.json). Compares Greedy (Beam=1) vs Character-Level Beam Search (Beam=3, 5)
-on 300 full multi-domain sentences under 33x33 sEMG confusion matrix simulation,
-and reports exact end-to-end real-time latency (stroke retrieval + LLM forward).
+Supports Pure End-to-End, Dual-Channel Hybrid, and Outlier-Robust Bayesian Calibrated
+Hybrid decoding (auto-detected via model_meta.json). Compares Greedy (Beam=1) vs
+Character-Level Beam Search (Beam=3, 5) on 300 full multi-domain sentences under
+33x33 sEMG confusion matrix simulation.
 """
 
 from __future__ import annotations
@@ -18,16 +18,27 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from bayesian_calibrator import OutlierRobustBayesianCalibrator
 from evaluate import detect_use_candidates
 from fast_stroke_engine import FastStrokeEngine
 from stroke_utils import PROJECT_ROOT, build_chat_messages
 
 
 class ContinuousStrokeDecoder:
-    def __init__(self, adapter_dir: str, device: torch.device, use_candidates: Optional[bool] = None) -> None:
+    def __init__(
+        self,
+        adapter_dir: str,
+        device: torch.device,
+        use_candidates: Optional[bool] = None,
+        bayes_beta: Optional[float] = None,
+        bayes_cap: float = 7.0,
+        bayes_pref_pen: float = 3.5,
+        bayes_homo_pen: float = 4.2,
+    ) -> None:
         self.device = device
         self.use_candidates = detect_use_candidates(adapter_dir, use_candidates)
-        self.engine = FastStrokeEngine() if self.use_candidates else None
+        self.bayes_beta = bayes_beta if bayes_beta is not None else (0.5 if self.use_candidates else 0.0)
+        self.engine = FastStrokeEngine() if (self.use_candidates or self.bayes_beta > 0.0) else None
 
         with open(PROJECT_ROOT / "data" / "lexicon_3498.json", "r", encoding="utf-8") as f:
             lex = json.load(f)
@@ -35,6 +46,19 @@ class ContinuousStrokeDecoder:
         self.vocab_chars = list(chars_map.keys())
         vocab_tids = [chars_map[ch]["qwen_token_id"] for ch in self.vocab_chars]
         self.vocab_token_ids = torch.tensor(vocab_tids, dtype=torch.long, device=device)
+
+        self.calibrator = (
+            OutlierRobustBayesianCalibrator(
+                self.vocab_chars,
+                chars_map,
+                beta=self.bayes_beta,
+                cap=bayes_cap,
+                pref_pen=bayes_pref_pen,
+                homo_pen=bayes_homo_pen,
+            )
+            if self.bayes_beta > 0.0
+            else None
+        )
 
         base_path = str(PROJECT_ROOT / "Qwen2.5-0.5B-Instruct")
         self.tokenizer = AutoTokenizer.from_pretrained(base_path)
@@ -58,16 +82,23 @@ class ContinuousStrokeDecoder:
         k: int = 5,
         full_cands: Optional[Sequence[str]] = None,
         prefix_cands: Optional[Sequence[str]] = None,
+        full_scored: Optional[Sequence[Tuple[str, float]]] = None,
+        prefix_scored: Optional[Sequence[Tuple[str, float]]] = None,
     ) -> List[List[Tuple[str, float]]]:
-        """Compute Top-K (char, log_prob) for a batch of candidate left contexts sharing the same stroke sequence."""
+        """Compute calibrated Top-K (char, log_prob) for a batch of left contexts."""
+        if full_cands is None and full_scored is not None and self.use_candidates:
+            full_cands = [c for c, _ in full_scored[:5]]
+        if prefix_cands is None and prefix_scored is not None and self.use_candidates:
+            prefix_cands = [c for c, _ in prefix_scored[:3]]
+
         prefixes: List[List[int]] = []
         for ctx in contexts:
             msgs = build_chat_messages(
                 ctx[-24:],
                 strokes,
                 target_char=None,
-                full_cands=full_cands,
-                prefix_cands=prefix_cands,
+                full_cands=full_cands if self.use_candidates else None,
+                prefix_cands=prefix_cands if self.use_candidates else None,
             )
             p = self.tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
             if not isinstance(p, list):
@@ -89,11 +120,14 @@ class ContinuousStrokeDecoder:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             hidden = self.model.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
             last_hidden = hidden[torch.arange(bsz, device=self.device), last_pos]
-            last_logits = self.model.lm_head(last_hidden)
-            cand = last_logits.index_select(1, self.vocab_token_ids).float()
+            cand = self.model.lm_head(last_hidden).index_select(1, self.vocab_token_ids).float()
             log_probs = torch.log_softmax(cand, dim=-1)
-            vals, idxs = torch.topk(log_probs, k=k, dim=-1)
 
+        if self.calibrator is not None and full_scored is not None:
+            ctx_len = max((len(c) for c in contexts), default=0)
+            log_probs = self.calibrator.calibrate_log_probs(log_probs, full_scored, prefix_scored or [], ctx_len)
+
+        vals, idxs = torch.topk(log_probs, k=k, dim=-1)
         out: List[List[Tuple[str, float]]] = []
         for i in range(bsz):
             out.append([(self.vocab_chars[int(idx)], float(val)) for val, idx in zip(vals[i], idxs[i])])
@@ -106,17 +140,18 @@ class ContinuousStrokeDecoder:
         llm_sec = 0.0
 
         for strokes in char_strokes:
-            full_c = None
-            pref_c = None
-            if self.use_candidates and self.engine is not None:
+            full_sc = None
+            pref_sc = None
+            if self.engine is not None:
                 t0 = time.perf_counter()
-                full_c, pref_c = self.engine.query_both(strokes, k_full=5, k_prefix=3)
+                full_sc = self.engine.query_full(strokes, k=15)
+                pref_sc = self.engine.query_prefix(strokes, k=5, exclude=[c for c, _ in full_sc])
                 stroke_sec += time.perf_counter() - t0
 
             t1 = time.perf_counter()
             ctxs = [b[1] for b in beams]
             topk_list = self.batch_topk_logprobs(
-                ctxs, strokes, k=max(beam_size, 1), full_cands=full_c, prefix_cands=pref_c
+                ctxs, strokes, k=max(beam_size, 1), full_scored=full_sc, prefix_scored=pref_sc
             )
             llm_sec += time.perf_counter() - t1
 
@@ -142,11 +177,15 @@ def main() -> None:
         default=str(PROJECT_ROOT / "data" / "test_sentences_300.jsonl"),
     )
     parser.add_argument("--beams", type=int, nargs="+", default=[1, 3, 5])
+    parser.add_argument("--bayes_beta", type=float, default=None)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    decoder = ContinuousStrokeDecoder(args.adapter_dir, device)
-    print(f"Adapter: {args.adapter_dir} | Mode: {'Dual-Channel Hybrid' if decoder.use_candidates else 'Pure End-to-End'}")
+    decoder = ContinuousStrokeDecoder(args.adapter_dir, device, bayes_beta=args.bayes_beta)
+    mode = "Dual-Channel Hybrid" if decoder.use_candidates else "Pure End-to-End"
+    if decoder.bayes_beta > 0:
+        mode += f" + Bayesian Calibration (beta={decoder.bayes_beta})"
+    print(f"Adapter: {args.adapter_dir} | Mode: {mode}")
 
     sents = [json.loads(line) for line in open(args.sentences_path, "r", encoding="utf-8")]
 
@@ -186,6 +225,7 @@ def main() -> None:
         results[f"beam_{B}"] = {
             "beam_size": B,
             "use_candidates": decoder.use_candidates,
+            "bayes_beta": decoder.bayes_beta,
             "sentences": len(sents),
             "total_chars": total_chars,
             "char_acc": round(char_acc, 4),
@@ -204,7 +244,8 @@ def main() -> None:
             f"Latency: {ms_stroke:.1f}ms(stroke)+{ms_llm:.1f}ms(LLM)={ms_total:.1f}ms/char ({dt:.1f}s)"
         )
 
-    out_path = Path(args.adapter_dir) / "continuous_eval_report.json"
+    suffix = f"_bayes{decoder.bayes_beta:.1f}" if decoder.bayes_beta > 0 else ""
+    out_path = Path(args.adapter_dir) / f"continuous_eval_report{suffix}.json"
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
     print(f"Saved continuous evaluation report to {out_path}")
