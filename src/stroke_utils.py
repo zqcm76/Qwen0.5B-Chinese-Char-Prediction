@@ -211,20 +211,43 @@ def apply_prefix_truncation(
     return seq[:keep]
 
 
-def format_user_prompt(left_context: str, llm_strokes: Sequence[str]) -> str:
+def format_user_prompt(
+    left_context: str,
+    llm_strokes: Sequence[str],
+    full_cands: Optional[Sequence[str]] = None,
+    prefix_cands: Optional[Sequence[str]] = None,
+) -> str:
     ctx_str = left_context if left_context else "无"
     stroke_str = " ".join(llm_strokes)
-    return f"左侧上下文：{ctx_str}\n笔画序列：{stroke_str}"
+    lines = [
+        f"左侧上下文：{ctx_str}",
+        f"笔画序列：{stroke_str}",
+    ]
+    if full_cands is not None:
+        lines.append(f"笔顺候选：{' '.join(full_cands) if full_cands else '无'}")
+    if prefix_cands is not None:
+        lines.append(f"前缀候选：{' '.join(prefix_cands) if prefix_cands else '无'}")
+    return "\n".join(lines)
 
 
 def build_chat_messages(
     left_context: str,
     llm_strokes: Sequence[str],
     target_char: Optional[str] = None,
+    full_cands: Optional[Sequence[str]] = None,
+    prefix_cands: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, str]]:
     msgs = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": format_user_prompt(left_context, llm_strokes)},
+        {
+            "role": "user",
+            "content": format_user_prompt(
+                left_context,
+                llm_strokes,
+                full_cands=full_cands,
+                prefix_cands=prefix_cands,
+            ),
+        },
     ]
     if target_char is not None:
         msgs.append({"role": "assistant", "content": target_char})

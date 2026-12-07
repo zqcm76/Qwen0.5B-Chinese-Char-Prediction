@@ -1,28 +1,34 @@
-"""Continuous autoregressive multi-character decoding.
+"""Continuous autoregressive multi-character decoding for real-time interactive writing.
 
-Compares Greedy Autoregressive decoding vs Character-Level Beam Search (B=3, B=5)
-on 300 full multi-domain sentences under 33x33 sEMG confusion matrix simulation.
+Supports both Pure End-to-End and Dual-Channel Hybrid LoRA adapters (auto-detected via
+model_meta.json). Compares Greedy (Beam=1) vs Character-Level Beam Search (Beam=3, 5)
+on 300 full multi-domain sentences under 33x33 sEMG confusion matrix simulation,
+and reports exact end-to-end real-time latency (stroke retrieval + LLM forward).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from evaluate import detect_use_candidates
+from fast_stroke_engine import FastStrokeEngine
 from stroke_utils import PROJECT_ROOT, build_chat_messages
 
 
 class ContinuousStrokeDecoder:
-    def __init__(self, adapter_dir: str, device: torch.device) -> None:
+    def __init__(self, adapter_dir: str, device: torch.device, use_candidates: Optional[bool] = None) -> None:
         self.device = device
+        self.use_candidates = detect_use_candidates(adapter_dir, use_candidates)
+        self.engine = FastStrokeEngine() if self.use_candidates else None
+
         with open(PROJECT_ROOT / "data" / "lexicon_3498.json", "r", encoding="utf-8") as f:
             lex = json.load(f)
         chars_map = lex["chars"]
@@ -50,11 +56,19 @@ class ContinuousStrokeDecoder:
         contexts: Sequence[str],
         strokes: Sequence[str],
         k: int = 5,
+        full_cands: Optional[Sequence[str]] = None,
+        prefix_cands: Optional[Sequence[str]] = None,
     ) -> List[List[Tuple[str, float]]]:
         """Compute Top-K (char, log_prob) for a batch of candidate left contexts sharing the same stroke sequence."""
         prefixes: List[List[int]] = []
         for ctx in contexts:
-            msgs = build_chat_messages(ctx[-24:], strokes, target_char=None)
+            msgs = build_chat_messages(
+                ctx[-24:],
+                strokes,
+                target_char=None,
+                full_cands=full_cands,
+                prefix_cands=prefix_cands,
+            )
             p = self.tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
             if not isinstance(p, list):
                 p = p["input_ids"]
@@ -85,18 +99,34 @@ class ContinuousStrokeDecoder:
             out.append([(self.vocab_chars[int(idx)], float(val)) for val, idx in zip(vals[i], idxs[i])])
         return out
 
-    def decode_sentence(self, char_strokes: Sequence[Sequence[str]], beam_size: int = 1) -> str:
+    def decode_sentence(self, char_strokes: Sequence[Sequence[str]], beam_size: int = 1) -> Tuple[str, float, float]:
+        """Decode a full continuous stroke-sequence sentence. Returns (text, stroke_sec, llm_sec)."""
         beams: List[Tuple[float, str]] = [(0.0, "")]
+        stroke_sec = 0.0
+        llm_sec = 0.0
+
         for strokes in char_strokes:
+            full_c = None
+            pref_c = None
+            if self.use_candidates and self.engine is not None:
+                t0 = time.perf_counter()
+                full_c, pref_c = self.engine.query_both(strokes, k_full=5, k_prefix=3)
+                stroke_sec += time.perf_counter() - t0
+
+            t1 = time.perf_counter()
             ctxs = [b[1] for b in beams]
-            topk_list = self.batch_topk_logprobs(ctxs, strokes, k=max(beam_size, 1))
+            topk_list = self.batch_topk_logprobs(
+                ctxs, strokes, k=max(beam_size, 1), full_cands=full_c, prefix_cands=pref_c
+            )
+            llm_sec += time.perf_counter() - t1
+
             next_beams: List[Tuple[float, str]] = []
             for (score, prefix), cands in zip(beams, topk_list):
                 for ch, lp in cands:
                     next_beams.append((score + lp, prefix + ch))
             next_beams.sort(key=lambda x: -x[0])
             beams = next_beams[:beam_size]
-        return beams[0][1]
+        return beams[0][1], stroke_sec, llm_sec
 
 
 def main() -> None:
@@ -104,7 +134,7 @@ def main() -> None:
     parser.add_argument(
         "--adapter_dir",
         type=str,
-        default=str(PROJECT_ROOT / "outputs" / "qwen05b_lora_stroke"),
+        default=str(PROJECT_ROOT / "outputs" / "qwen05b_lora_hybrid"),
     )
     parser.add_argument(
         "--sentences_path",
@@ -116,11 +146,9 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     decoder = ContinuousStrokeDecoder(args.adapter_dir, device)
+    print(f"Adapter: {args.adapter_dir} | Mode: {'Dual-Channel Hybrid' if decoder.use_candidates else 'Pure End-to-End'}")
 
-    sents = []
-    with open(args.sentences_path, "r", encoding="utf-8") as f:
-        for line in f:
-            sents.append(json.loads(line))
+    sents = [json.loads(line) for line in open(args.sentences_path, "r", encoding="utf-8")]
 
     results = {}
     for B in args.beams:
@@ -129,11 +157,15 @@ def main() -> None:
         correct_chars = 0
         exact_sents = 0
         first_char_correct = 0
+        total_stroke_sec = 0.0
+        total_llm_sec = 0.0
         samples_preview = []
 
         for idx, row in enumerate(sents):
             gold = row["text"]
-            pred = decoder.decode_sentence(row["char_strokes"], beam_size=B)
+            pred, s_sec, l_sec = decoder.decode_sentence(row["char_strokes"], beam_size=B)
+            total_stroke_sec += s_sec
+            total_llm_sec += l_sec
             total_chars += len(gold)
             correct_chars += sum(1 for a, b in zip(gold, pred) if a == b)
             if pred == gold:
@@ -147,27 +179,32 @@ def main() -> None:
         char_acc = correct_chars / max(total_chars, 1)
         sent_acc = exact_sents / max(len(sents), 1)
         first_acc = first_char_correct / max(len(sents), 1)
-        ms_per_char = dt / max(total_chars, 1) * 1000.0
+        ms_stroke = total_stroke_sec / max(total_chars, 1) * 1000.0
+        ms_llm = total_llm_sec / max(total_chars, 1) * 1000.0
+        ms_total = dt / max(total_chars, 1) * 1000.0
 
         results[f"beam_{B}"] = {
             "beam_size": B,
+            "use_candidates": decoder.use_candidates,
             "sentences": len(sents),
             "total_chars": total_chars,
             "char_acc": round(char_acc, 4),
             "cer": round(1.0 - char_acc, 4),
             "exact_sentence_acc": round(sent_acc, 4),
             "first_char_acc": round(first_acc, 4),
+            "ms_stroke_per_char": round(ms_stroke, 2),
+            "ms_llm_per_char": round(ms_llm, 2),
+            "ms_total_per_char": round(ms_total, 2),
             "elapsed_sec": round(dt, 2),
-            "ms_per_char": round(ms_per_char, 2),
             "preview": samples_preview[:10],
         }
         print(
             f"[Continuous Beam={B}] CharAcc={char_acc*100:.2f}% (CER={(1-char_acc)*100:.2f}%) | "
             f"ExactSent={sent_acc*100:.2f}% | FirstChar={first_acc*100:.2f}% | "
-            f"{ms_per_char:.1f} ms/char ({dt:.1f}s)"
+            f"Latency: {ms_stroke:.1f}ms(stroke)+{ms_llm:.1f}ms(LLM)={ms_total:.1f}ms/char ({dt:.1f}s)"
         )
 
-    out_path = PROJECT_ROOT / "outputs" / "continuous_eval_report.json"
+    out_path = Path(args.adapter_dir) / "continuous_eval_report.json"
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
     print(f"Saved continuous evaluation report to {out_path}")
